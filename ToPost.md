@@ -1,124 +1,129 @@
-# 4주차 노트 (11/18~11/19) · 지연·메모리 프로파일링
+# 5주차 노트 (11/20~11/24) · Qualcomm AI Hub로 실기기 프로파일링
 
-## 레이턴시 측정 (`bench.py`)
-```python
-def bench(model_path, x, warmup=10, runs=100):
-    sess = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
-    name = sess.get_inputs()[0].name
-    for _ in range(warmup):
-        sess.run(None, {name: x})
-    times = []
-    for _ in range(runs):
-        t0 = time.perf_counter()
-        sess.run(None, {name: x})
-        t1 = time.perf_counter()
-        times.append((t1 - t0) * 1000)
-    return times
+## AI Hub가 하는 일
 ```
-- warm-up: 처음 몇 번은 메모리 할당·캐시 적재 때문에 느림 → 버리고 측정
-- p90 = `np.percentile(times, 90)`: 100번 중 느린 쪽 10%가 시작되는 값. 실시간에선 평균보다 꼬리 지연이 끊김을 결정
+[내 노트북]  python aihub_compile.py  ──업로드──▶  [Qualcomm 클라우드]
+              (qai_hub 라이브러리)                  compile: ONNX → 그 기기용 형식
+                                                    profile: 실제 Galaxy에 올려서 측정
+[웹 Workbench]  ◀── job 결과 (지연·메모리·층별 NPU/CPU)
+```
+- 코드는 로컬, 무거운 일은 클라우드, 웹은 결과 대시보드. 폰·GPU 없어도 됨
+- 모든 job에는 ID가 있음 → `client.get_job("ID")`로 다시 불러오기
 
-| 모델 | mean | p90 |
+## 세팅
+```
+uv pip install qai-hub                  
+qai-hub configure --api_token <토큰>    
+qai-hub list-devices                    # 토큰 확인 겸 기기 목록
+```
+- 설치 버전 `0.58.0`: 문서 예제의 `hub.Client()` 방식과 `hub.submit_compile_job()` 방식 둘 다 됨. 모듈 함수는 안에서 기본 Client를 만들어 쓰는 것
+
+## 기기 고르기 (`aihub_devices.py`)
+```python
+for d in hub.get_devices():
+    if "Galaxy" in str(d):
+        if "framework:qnn" in d.attributes:
+            print(d.name, d.os)
+```
+| 속성 | 뜻 |
+|---|---|
+| `hexagon:v79` | Qualcomm NPU 세대 (클수록 최신) |
+| `htp-supports-fp16` | HTP(Hexagon Tensor Processor, = NPU)가 FP16 지원 |
+| `framework:qnn` | QNN(Qualcomm NPU 런타임)으로 실행 가능 |
+| `framework:tflite` / `onnx` | 일반 런타임으로도 실행 가능 |
+
+- `framework:qnn`이 없는 Galaxy = Exynos 3종(Note 20, A53, A14) + Tab S7(`v66`, 구형) → NPU 못 씀
+- `(Family)` = S25 / S25+ / Ultra 중 비어 있는 기기. 칩이 같아서 결과 거의 같고 대기가 짧음
+
+## target_runtime: 무엇이 결정되나 (`aihub_compile.py`)
+- **양자화 여부는 모델 파일이 정함.** QDQ INT8 ONNX를 넣으면 어떤 runtime이든 INT8로 나감 ("양자화 값을 그대로 쓴다")
+- `target_runtime`은 **어떤 형식으로 굽고 기기에서 어떤 실행기로 돌리나**
+
+| target_runtime | 결과 | RasEyes로 치면 |
 |---|---|---|
-| FP32 | 52.4 ms | 53.5 ms |
-| INT8 | 22.8 ms | 23.0 ms |
-| 배율 | **≈ 2.3배** 빠름 | |
+| (기본) `tflite` | `.tflite`, 실행 시 NPU로 갈 부분을 나눔 | ONNX를 올려서 런타임이 알아서 나누게 |
+| `onnx` | `.onnx` + ORT의 QNN 실행기(QNNExecutionProvider) | 위와 비슷 |
+| `qnn_dlc` 등 | QNN 전용 형식, NPU 직접 겨냥 | `.rknn` |
 
-- mean ≈ p90 → 튀는 값 없이 안정적
-- 첫 실행에선 FP32 30.9 / INT8 16.5ms였음. **절대값은 실행마다 크게 바뀜**(CPU 클럭·절전·백그라운드) → 같은 실행 안의 **비율**만 비교할 것
+- 셋 다 NPU를 쓸 수 있음. 차이는 NPU에 못 올라가는 연산을 CPU로 얼마나 넘기냐(fallback)
 
-### 왜 INT8이 빨라졌나
-- QDQ 포맷은 파일상 `Quantize → Dequantize → Conv(FP32)` 순서. 그대로 돌면 오히려 느림
-- ONNX Runtime이 세션 만들 때 그래프 최적화로 이 패턴을 `QLinearConv` 같은 **정수 연산 노드로 합침**(fusion) → 실제 계산은 int8
-
-### 왜 4배가 아니라 2배대인가
-- 4배는 **크기**(4바이트 → 1바이트) 얘기. 속도는 다름
-- 처음 생각: "일부 연산은 여전히 float로 돌고, int8 ↔ float로 바꾸는 데도 시간이 들어서 그럴 것"
-  - 실제로 재 보니 **아니었음**. float로 도는 연산은 합쳐서 0.1ms, 바꾸는 시간은 0.4ms뿐 (전체 18.5ms 중)
-
-## ORT 프로파일링 (`profile_ort.py`)
+## compile → profile
 ```python
-opts = ort.SessionOptions()
-opts.enable_profiling = True                  # 노드별 시간 기록
-sess = ort.InferenceSession(path, sess_options=opts, providers=[...])
-# warm-up 3 + 측정 10
-json_path = sess.end_profiling()              # JSON 파일 이름 반환
+client = hub.Client()
+device = hub.Device("Samsung Galaxy S25 (Family)")
+
+# compile (한 번만)
+# compile_job = client.submit_compile_job(
+#     model="models/yolov8n-int8_fixed.onnx",   # 이미 ONNX라 파일 경로만. torch.export는 PyTorch 예제용
+#     device=device,
+#     options="--target_runtime onnx")
+# print(compile_job.url); compile_job.wait()
+
+compiled_job = client.get_job("jgj6eze1p")      # 끝난 compile job 다시 쓰기
+profile_job = client.submit_profile_job(model=compiled_job.get_target_model(), device=device)
+print(profile_job.url)
+profile_job.wait()
 ```
-- 세션 만들 때부터 끝까지 전부 기록됨 (warm up은 제외하고 읽기)
-  - 추론 1번마다 `"name": "model_run"` 항목 1개 → 4번째 `model_run`의 `ts` 이후 Node만 합침
-- JSON에서 쓰는 키: `cat`("Node"만), `dur`(µs), `ts`(시작 시각), `args.op_name`(연산 종류)
-- 집계: `total[op] = total.get(op, 0) + dur` → `sorted(total.items(), key=lambda kv: kv[1], reverse=True)`
-  - `lambda kv: kv[1]` = (이름, 시간) 쌍에서 시간을 기준으로
-- 메모리 정보도 있음: `activation_size`(그 노드 출력 크기). 예: Concat_3 = 1×84×8400×4바이트 = 2,822,400
+- profile의 `model=`에는 **원본 파일이 아니라 compile 결과**(`get_target_model()`). 원본을 넣으면 compile에서 최적화한 게 반영 안 된 숫자가 나옴
+- `print(job.url)`은 `wait()`/다운로드 **앞에** → 진행 중에 웹에서 확인
+- `input_specs`는 ONNX면 생략 (파일이 shape을 가짐).
 
-### 연산별 FP32 vs INT8 (ms, 추론 1번)
-| 연산 | FP32 | INT8 | 배율 |
-|---|---|---|---|
-| Conv | 37.0 | 8.2 | **4.5배↓** |
-| Softmax | 7.0 | 0.8 | 9배↓ |
-| SiLU | 3.2 (`QuickGelu` 1개) | 4.6 (`QLinearSigmoid` + `QLinearMul`) | **느려짐** |
-| Concat | 1.2 | 2.2 | 느려짐 |
-| Resize | 0.5 (`Upsample`) | 1.3 | 느려짐 |
-| 레이아웃 변환 | 2.3 (`ReorderInput/Output`) | 0.5 (`Transpose`) | 줄어듦 |
-| 합계 | ≈ 52 | ≈ 18.5 | ≈ 2.8배 |
+## 오늘 밟은 함정: 로컬에선 되는데 AI Hub가 거부
+```
+❌ FAILED  Tensors {'output0'} occur in value_info but also in model IO.
+```
+- `value_info` = 중간 텐서 shape 메모(없어도 돌아감). ONNX 규칙상 **입출력 텐서는 여기 들어가면 안 됨**
+- 1주차 export(PyTorch 2.14 exporter)가 `output0`을 둘 다에 넣었고, 3주차 INT8도 그대로 복사
+- 로컬 ORT는 너그럽게 넘어감, AI Hub는 compile 전에 엄격하게 검사
 
-- **Conv = compute-bound**: 곱셈·덧셈이 많음 → int8로 한 번에 4배 많은 숫자 처리 → 거의 4배 그대로
-- **SiLU·Concat·Resize = memory-bound**: 값마다 계산 한두 번, 시간은 feature map 읽고 쓰기 → int8 이득 작음. **몇 번에 나눠 읽고 쓰느냐(fusion)**가 더 중요
-  - FP32는 ORT가 `Sigmoid` + `Mul`을 `QuickGelu` 하나로 합침. INT8은 합치는 규칙이 없어 두 번 → 오히려 느림
-- **암달의 법칙**: Conv 비중 71%(FP32) → 44%(INT8). 빨라진 부분이 줄수록 안 빨라진 부분이 전체를 결정
-- SiLU(Sigmoid + Mul)가 INT8 시간의 **25%**. 계산량(FLOPs)은 Conv에 몰려 있어도 시간은 아님
-
-## FP32 vs INT8 한눈에
-| | FP32 | INT8 | 변화 |
-|---|---|---|---|
-| 지연 (mean, CPU) | 52.4 ms | 22.8 ms | ≈ 2.3배 빠름 |
-| 크기 | 13 MB | 3.4 MB | ≈ 1/4 |
-| mAP50-95 (coco128) | 0.452 | 0.367 | −0.085 (약 19%↓) |
-| mAP50 | 0.606 | 0.557 | −0.049 |
-
-- 지연은 이번 주 `bench.py`, mAP는 3주차 `eval_map.py` 결과 (INT8 = `Concat_3` 제외 버전)
-
-## 레이어별 오차: 어디서 정확도가 새나 (`layer_error.py`)
-3주차 숙제: mAP50-95가 19% 떨어졌고 박스 위치가 덜 정확함 → 어느 레이어에서?
-
-**방법**: 같은 이미지(coco128 5장)를 FP32·INT8에 넣고 중간 출력을 하나씩 비교. ORT에 이미 있는 `qdq_loss_debug` 사용
+**해결 (`fix_onnx.py`)**: `output0`만 빼고 새 이름으로 저장. 원본은 그대로
 ```python
-modify_model_output_intermediate_tensors("yolov8n.onnx", "yolov8n_modified.onnx")  # 중간값도 출력으로
-fp32_acts = collect_activations("yolov8n_modified.onnx", ImageReader(paths))       # {텐서이름: [배열...]}
-int8_acts = collect_activations("yolov8n-int8_modified.onnx", ImageReader(paths))
-match = create_activation_matching(int8_acts, fp32_acts)   # QDQ 모델이 먼저
-err = compute_activation_error(match)                      # {이름: {"qdq_err", "xmodel_err"}}
-sorted(err.items(), key=lambda kv: kv[1]["xmodel_err"])[:10]
+m = onnx.load("models/yolov8n-int8.onnx")
+target = None
+for v in m.graph.value_info:
+    if v.name == "output0":
+        target = v
+m.graph.value_info.remove(target)      # 반복문 밖에서 지우기 (안에서 지우면 항목을 건너뜀)
+onnx.save(m, "models/yolov8n-int8_fixed.onnx")
 ```
-- 텐서 수: FP32 242 / INT8 612 (Q/DQ 노드 출력까지 포함)
-- reader는 `iter()`라 한 번 읽으면 빔 → 모델마다 새로 만들기
 
-**두 숫자 (SQNR, dB, 낮을수록 나쁨)**
-- `qdq_err`: 그 레이어 **하나만** 양자화할 때 생긴 오차
-- `xmodel_err`: FP32 모델과 비교한 오차 = **앞에서 쌓인 것까지** 포함
-- 비유 (전화 게임): `qdq_err` = 들은 걸 얼마나 정확히 옮겼나 / `xmodel_err` = 처음 문장과 얼마나 다른가
+## 결과: Galaxy S25 (Family), `--target_runtime onnx`
 
-**결과 (`xmodel_err` 나쁜 순 상위)**
+| | 로컬 노트북 CPU (4주차) | S25 FP32 | S25 INT8 | S25 배율 |
+|---|---|---|---|---|
+| 추론 지연 (min / median) | FP32 52.4 / INT8 22.8 ms (mean) | 2.92 / 2.96 ms | **1.10 / 1.12 ms** | **≈ 2.65배** (로컬 2.3배) |
+| 실행 위치 | CPU | NPU 244층 (전부) | NPU 250층 / CPU 1층 | |
+| 추론 메모리 | — | 0~166 MB | 0~55 MB | ≈ 1/3 |
+| First / Subsequent app load | — | 1.25 s / 197 ms | 798 ms / 210 ms | |
 
-| 텐서 | xmodel_err | qdq_err |
+- 로컬 22.8 → S25 1.1 ms(약 20배)는 **INT8 효과가 아니라 기기 + NPU 효과**. 양자화 효과는 같은 S25끼리 비교: 2.65배
+- 4배가 아닌 이유는 4주차와 같음: 4배는 크기 얘기, 속도는 연산마다 이득이 다름
+- Qualcomm NPU(HTP)는 FP32 연산을 하지 않아서 float 모델은 보통 **FP16으로 낮춰** 돌림 (`htp-supports-fp16`) → 엄밀히는 "FP16 vs INT8" 비교
+  - 확인: FP32 profile job의 Runtime Configurations → QNN Execution Provider Options `enable_htp_fp16_precision = "1"`
+  - 같은 표의 `htp_performance_mode = "burst"`: NPU를 최대 클럭으로 돌린 숫자. 실제 앱은 발열·배터리 때문에 이보다 느릴 수 있음
+  
+### 층별 표에서 읽은 것
+1. **CPU로 간 1층 = `images_QuantizeLinear`** (130 µs): INT8만 있음. 입력 float32 → int8 변환을 CPU가 함. 전체의 10% 넘음 → 암달의 법칙: NPU가 빨라질수록 남은 CPU 조각이 커 보임. FP32는 이 변환이 필요 없어서 CPU 0층
+2. **`Transpose` FP32 970 µs vs INT8 456 µs (약 2배)**: NCHW → NHWC 레이아웃 변환. 계산 없이 이미지를 다시 쓰는 memory-bound 연산 → 시간이 **옮기는 바이트 수에 비례**(FP16 2바이트 vs INT8 1바이트). 4주차 이론이 숫자로 맞음
+3. **"0 µs" = 합쳐짐(fusion), 시간은 덩어리의 마지막 층에 몰아서 표시**
+   - FP32: `Conv` 0 / `Sigmoid` 0 / `Mul` 1.33 ms → Conv+SiLU가 연산 하나
+   - INT8: `Conv` 404 µs / `Sigmoid` 0 / `Mul` 241 µs → Sigmoid만 합쳐짐
+   - 그래서 "Mul이 느리다"가 아니라 "합쳐진 덩어리가 이만큼"으로 읽기. `model.0` 블록: FP32 1.33 ms vs INT8 0.65 ms
+4. **층 수 244 vs 251**: INT8에 양자화 변환 층이 더 붙음
+
+- 층별 µs는 따로 잰 값이라 합이 전체 지연과 딱 맞지 않을 수 있음 → 상대적 크기로 볼 것
+
+
+## job 기록
+| job | ID | 비고 |
 |---|---|---|
-| `/model.21/Split` | 6.5 | 358.3 |
-| `/model.18/Split` | 6.8 | 361.3 |
-| `/model.8/cv2/act/Mul` | 7.1 | 31.6 |
-| `/model.7/act/Mul` | 7.3 | 32.9 |
-| `/model.8/Split` | 7.6 | 364.3 |
-| `/model.21/cv2/act/Mul` | 7.7 | 30.3 |
-| `/model.22/cv2.2/cv2.2.0/act/Mul` | 7.8 | 35.8 |
-| `/model.22/cv2.1/cv2.1.1/conv/Conv` | 8.0 | 28.9 |
+| FP32 compile | `jp08l3l05` | `yolov8n_fixed.onnx` |
+| INT8 compile | `jgj6eze1p` | `yolov8n-int8_fixed.onnx` |
+| INT8 profile | `j571x06q5` | 위 결과 |
+| FP32 profile | `jg97wjdv5` | 위 결과 |
 
-**읽은 것**
-- 가장 나쁜 곳은 head가 아니라 **깊은 경로**(backbone 끝 `model.7~8`, neck `model.18`, `model.21`)
-- `qdq_err`는 대부분 20~35 dB로 괜찮은데 `xmodel_err`는 7~11 dB → **한 레이어가 망친 게 아니라 레이어마다 작은 오차가 쌓인 것**
-  - `Split`이 가장 깔끔한 예: 자르기만 해서 자체 오차 ≈ 0(358 dB)인데 `xmodel_err`는 꼴찌. 이미 틀린 값을 그대로 넘겨받음
-- head(`model.22`) 안에선 박스 갈래 `cv2`(7.8~8.0)가 클래스 갈래 `cv3`(8.8~11)보다 조금 나쁨 → "mAP50-95가 더 떨어짐 = 위치가 덜 정확"과 일치
-
-## RasEyes 연결
-- RKNN 변환 로그의 "NPU 미지원 → CPU fallback" = 위 "정수 버전 없는 연산"과 같은 현상. NPU↔CPU 왕복 비용 때문에 기대만큼 안 빨라짐
-- `rknn.build()`가 정수 연산으로 바꿔 주는 단계 ≈ ORT의 QDQ fusion
-- rknn-toolkit2의 `accuracy_analysis()`가 위 `layer_error.py`와 같은 일(레이어별 FP32 vs 양자화 출력 비교)을 함. RasEyes INT8 정확도가 떨어지면 이걸로 쌓이는 지점부터 찾기
-- NPU도 Conv는 압도적으로 빠르지만 SiLU·Concat 같은 memory-bound 연산은 비중이 커짐. NPU용 모델에서 SiLU → ReLU로 바꾸는 이유 중 하나: ReLU는 Conv에 합쳐서(fusion) 거의 공짜로 처리되기 쉬움
+## 📖 논문 훑기 · PerCom 2026 On-Modem DNN
+"Beyond Communication: On-Modem DNN Inference and Training for Home Appliances" (Insung Jung · LG전자, Seulki Lee · KAIST)
+- **무엇을**: 가전의 와이파이 모뎀 칩에서 DNN 추론 + 학습까지. LG 세탁기에 실제로 올려서 남은 세탁 시간 예측, 불균형(UE) 예측
+- **왜**: 가전의 80~90%는 네트워크에 연결되지 않아서 모뎀이 놀고 있음
+- **어떤 칩**: ARM Cortex-M4, RAM 2MB, Flash 4MB. Orange Pi 5(8GB)와 RAM만 약 4,000배 차이. 학습 메모리를 바이트 단위로 줄임(Table III)
