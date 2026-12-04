@@ -16,7 +16,7 @@ permalink: /projects/timemanager/
 
 ## 개발 로그
 
-아래 포스트들에서 개발 과정을 기록하고 있습니다.
+개발 과정은 아래 회고에 정리했습니다.
 
 {% for post in site.posts %}{% if post.categories contains 'TimeManager' %}
 - [{{ post.title }}]({{ post.url }}) <small>{{ post.date | date: "%Y-%m-%d" }}</small>
