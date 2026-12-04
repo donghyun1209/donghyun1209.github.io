@@ -33,7 +33,7 @@ An edge AI walking assist device PoC that detects chest and head height obstacle
 
 ## EPITECH (프랑스 교환학생)
 
-### [TimeManager](/projects/timemanager/) — 2026.09 ~ (진행 중)
+### [TimeManager](/projects/timemanager/) — 2026.09 ~ 2026.10
 
 > 직원 근무시간(clock-in/out, working time) 관리 시스템을 만드는 팀 프로젝트.
 

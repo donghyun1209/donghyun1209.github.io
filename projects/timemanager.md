@@ -4,11 +4,11 @@ title: "TimeManager (EPITECH)"
 permalink: /projects/timemanager/
 ---
 
-> **EPITECH TimeManager** — 프랑스 EPITECH 교환학생 기간 중 진행 중인 팀 프로젝트.
+> **EPITECH TimeManager** — 프랑스 EPITECH 교환학생 기간 중 진행한 팀 프로젝트.
 
 **학교**: EPITECH (프랑스) — 교환학생 과정\\
 **형태**: 팀 프로젝트\\
-**상태**: 진행 중 (2026.09~)
+**상태**: 완료 (2026.09 ~ 2026.10)
 
 ---
 
