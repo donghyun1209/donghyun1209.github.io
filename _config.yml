@@ -209,6 +209,7 @@ exclude:
   - docs
   - tools
   - README.md
+  - ToPost.md
   - LICENSE
   - purgecss.js
   - "*.config.js"
